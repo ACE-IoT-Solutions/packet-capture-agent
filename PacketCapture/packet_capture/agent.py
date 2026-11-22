@@ -48,7 +48,7 @@ from packet_capture.analytics import (
     process_pcap,
 )
 
-__version__ = "1.9.1"
+__version__ = "1.9.2"
 
 
 def packet_capture(config_path, **kwargs):
@@ -503,6 +503,7 @@ class PacketCapture(Agent):
                         self.get_api_url(),
                         files=(("file", (f"{file_name}", filedata)),),
                         headers={"Authorization": f"Bearer {self.api_key}"},
+                        timeout=15,
                     )
                     response = grequests.map(
                         [request], exception_handler=self.grequests_exception_handler

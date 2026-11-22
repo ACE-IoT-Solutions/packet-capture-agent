@@ -118,6 +118,8 @@ This agent originally used pyshark for packet processing, but has been refactore
 - **More direct access**: Works directly with packet data instead of going through parsing layers
 
 ## Version History
+- 1.9.2:
+  - Add a 15-second upload request timeout so stalled connections release the upload lock and allow periodic retries
 - 1.9.1:
   - Execute tcpdump command directly without going through a shell
 - 1.9.0:
