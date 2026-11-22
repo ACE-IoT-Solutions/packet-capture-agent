@@ -118,6 +118,8 @@ This agent originally used pyshark for packet processing, but has been refactore
 - **More direct access**: Works directly with packet data instead of going through parsing layers
 
 ## Version History
+- 1.9.4:
+  - Add 0–15 seconds of random jitter to the five-minute upload timeout cooldown
 - 1.9.3:
   - Pause uploads for five minutes after a request timeout before allowing periodic retries
 - 1.9.2:

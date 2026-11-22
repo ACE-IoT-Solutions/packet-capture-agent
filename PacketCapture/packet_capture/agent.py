@@ -22,6 +22,7 @@ import signal
 import sys
 import traceback
 from datetime import datetime, timedelta, timezone
+from random import uniform
 from time import monotonic
 from typing import Dict, Type, Union
 
@@ -50,7 +51,7 @@ from packet_capture.analytics import (
     process_pcap,
 )
 
-__version__ = "1.9.3"
+__version__ = "1.9.4"
 
 
 def packet_capture(config_path, **kwargs):
@@ -742,8 +743,9 @@ class PacketCapture(Agent):
         """
         _log.error(f"Request failed: {request.url} with exception: {exception}")
         if isinstance(exception, Timeout):
-            self.upload_retry_after = monotonic() + 300
-            _log.warning("Upload timed out; pausing uploads for 5 minutes.")
+            cooldown = 300 + uniform(0, 15)
+            self.upload_retry_after = monotonic() + cooldown
+            _log.warning("Upload timed out; pausing uploads for %.1f seconds.", cooldown)
 
     @Core.receiver("onstart")
     def onstart(self, sender, **kwargs):
