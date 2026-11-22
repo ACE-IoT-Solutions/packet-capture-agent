@@ -22,10 +22,12 @@ import signal
 import sys
 import traceback
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from typing import Dict, Type, Union
 
 import gevent
 import grequests
+from requests.exceptions import Timeout
 from opentelemetry import metrics as otel_metrics
 from opentelemetry.metrics import Observation
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
@@ -48,7 +50,7 @@ from packet_capture.analytics import (
     process_pcap,
 )
 
-__version__ = "1.9.2"
+__version__ = "1.9.3"
 
 
 def packet_capture(config_path, **kwargs):
@@ -148,6 +150,7 @@ class PacketCapture(Agent):
 
         self.captures: Dict[str, any] = {}
         self.upload_lock = gevent.lock.BoundedSemaphore()
+        self.upload_retry_after = 0.0
         self.analytics_lock = gevent.lock.BoundedSemaphore()
         self.data_path = kwargs.get("data_path", None)
 
@@ -487,7 +490,9 @@ class PacketCapture(Agent):
         """
         Upload captured packets to ace API
         """
-        # _log.debug("Attemping to collect files for upload")
+        if monotonic() < self.upload_retry_after:
+            _log.debug("Upload timeout cooldown active, skipping upload.")
+            return
         if self.upload_lock.locked():
             _log.debug("Upload lock is currently held, skipping upload.")
             return
@@ -736,6 +741,9 @@ class PacketCapture(Agent):
         This is called when a request fails.
         """
         _log.error(f"Request failed: {request.url} with exception: {exception}")
+        if isinstance(exception, Timeout):
+            self.upload_retry_after = monotonic() + 300
+            _log.warning("Upload timed out; pausing uploads for 5 minutes.")
 
     @Core.receiver("onstart")
     def onstart(self, sender, **kwargs):
