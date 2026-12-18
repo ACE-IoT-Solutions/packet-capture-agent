@@ -18,13 +18,16 @@ import glob
 import gzip
 import logging
 import os
+import shutil
 import signal
 import sys
+import tempfile
 import traceback
 from datetime import datetime, timedelta, timezone
+from importlib.metadata import version as package_version
 from random import uniform
 from time import monotonic
-from typing import Dict, Type, Union
+from typing import Dict, Union
 
 import gevent
 import grequests
@@ -39,12 +42,18 @@ utils.setup_logging()
 _log = logging.getLogger(__name__)
 _log.info("setup logging")
 # Import local analytics module
-from packet_capture.metrics import OtlpMetrics
 from packet_capture.analytics import (
     generate_scores,
     get_local_broadcast,
     process_pcap,
 )
+from packet_capture.capture_upload import (
+    annotation_path,
+    load_upload_fields,
+    remove_annotations,
+    save_annotations,
+)
+from packet_capture.metrics import OtlpMetrics
 
 __version__ = "1.10.0"
 
@@ -419,13 +428,14 @@ class PacketCapture(Agent):
             threshold_time = datetime.now(timezone.utc) - timedelta(days=89)
             for file_path in glob.glob(f"{self.get_agent_data_path()}/*.pcap"):
                 file_name = os.path.basename(file_path)
-                if file_name not in self.captures:
+                if file_path not in self.captures:
                     file_time_str = file_name.split("_")[1]
                     file_time = datetime.strptime(
                         file_time_str, "%Y-%m-%dT%H-%M-%S"
                     ).replace(tzinfo=timezone.utc)
                     if file_time < threshold_time:
                         os.remove(file_path)
+                        remove_annotations(file_path)
                         _log.info(f"Removed old capture file: {file_path}")
                     else:
                         self.compress_capture_file(
@@ -473,11 +483,29 @@ class PacketCapture(Agent):
         This will create a .gz file with the same name as the capture file.
         :param capture_file: The path to the capture file.
         """
-        with open(capture_file, "rb") as file:
-            with open(f"{capture_file}.gz", "wb") as compressed_file:
-                with gzip.GzipFile(fileobj=compressed_file, mode="wb") as gz:
-                    gz.write(file.read())
-        os.remove(capture_file)  # Remove the original file after compression
+        temporary = None
+        try:
+            with open(capture_file, "rb") as source:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=os.path.dirname(capture_file) or ".",
+                    prefix=os.path.basename(capture_file) + ".",
+                    suffix=".tmp",
+                    delete=False,
+                ) as compressed:
+                    temporary = compressed.name
+                    with gzip.GzipFile(
+                        filename=os.path.basename(capture_file),
+                        fileobj=compressed,
+                        mode="wb",
+                    ) as gz:
+                        shutil.copyfileobj(source, gz)
+            # Upload scans must never see a partially written gzip file.
+            os.replace(temporary, f"{capture_file}.gz")
+            os.remove(capture_file)
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.remove(temporary)
 
     def get_api_url(self) -> str:
         """
@@ -520,6 +548,7 @@ class PacketCapture(Agent):
                     request = grequests.post(
                         self.get_api_url(),
                         files=(("file", (f"{file_name}", filedata)),),
+                        data=load_upload_fields(file_path),
                         headers={"Authorization": f"Bearer {self.api_key}"},
                         timeout=15,
                     )
@@ -535,6 +564,7 @@ class PacketCapture(Agent):
                     if response.status_code == 201:
                         _log.info(f"Upload successful: {response.text}")
                         os.remove(file_path)
+                        remove_annotations(file_path)
                     elif response.status_code == 401:
                         _log.error(
                             f"Unauthorized: Invalid API key or token. {response.text}"
@@ -596,6 +626,19 @@ class PacketCapture(Agent):
         capture_start_time = datetime.now(timezone.utc)
         ports_str = self.generate_port_list(self.ports)
         capture_file_path = self.get_capture_path(capture_start_time)
+        if capture_file_path in self.captures or any(
+            os.path.exists(path)
+            for path in (
+                capture_file_path,
+                capture_file_path + ".gz",
+                annotation_path(capture_file_path),
+            )
+        ):
+            _log.warning(
+                "Skipping capture rather than replacing queued file %s",
+                capture_file_path,
+            )
+            return
 
         # Build filter expression tokens (ports_str may be "47808 or port 47809")
         filter_expr = f"proto {self.protocol} and port {ports_str}".split()
@@ -603,6 +646,24 @@ class PacketCapture(Agent):
         if self.interface:
             command += ["-i", self.interface]
 
+        # Snapshot settings before yielding to capture/configuration greenlets.
+        capture_metadata = {
+            "schema_version": 1,
+            "agent": {"name": "packet-capture-agent", "version": __version__},
+            "capture": {
+                "started_at": capture_start_time.isoformat(),
+                "requested_duration_seconds": self.capture_duration,
+                "interface": self.interface,
+                "protocol": self.protocol,
+                "ports": [self.ports]
+                if isinstance(self.ports, int)
+                else list(self.ports),
+                "filter": " ".join(filter_expr),
+            },
+            "analysis": {"status": "disabled"},
+        }
+        analytics_enabled = self.analytics_enabled
+        capture_completed_cleanly = False
         _log.info(
             f"capturing packets on ports {ports_str} for {self.capture_duration}s"
         )
@@ -616,7 +677,7 @@ class PacketCapture(Agent):
             self.captures[capture_file_path] = this_capture
             # Send SIGINT after capture_duration so tcpdump flushes and closes cleanly.
             # SIGINT (not SIGKILL) lets tcpdump write the pcap trailer, preventing truncation.
-            gevent.sleep(self.capture_duration)
+            gevent.sleep(capture_metadata["capture"]["requested_duration_seconds"])
             this_capture.send_signal(signal.SIGINT)
             retcode = this_capture.wait(timeout=10)
             if retcode not in (0, -2):  # 0 = clean exit, -2 = SIGINT (expected)
@@ -651,12 +712,23 @@ class PacketCapture(Agent):
             )
             return
         else:
+            capture_completed_cleanly = True
             _log.info("tcpdump command completed successfully.")
             self.vip.health.set_status(STATUS_GOOD)
         finally:
             self.core.schedule(
                 datetime.now() + timedelta(seconds=5), self._cleanup_files
             )
+        capture_end_time = datetime.now(timezone.utc)
+        capture_metadata["capture"].update(
+            {
+                "ended_at": capture_end_time.isoformat(),
+                "duration_seconds": (
+                    capture_end_time - capture_start_time
+                ).total_seconds(),
+                "completed_cleanly": capture_completed_cleanly,
+            }
+        )
         # check for empty capture file, handle accordingly
         if os.path.getsize(capture_file_path) == 0:
             _log.warning(
@@ -665,28 +737,51 @@ class PacketCapture(Agent):
             os.remove(capture_file_path)
             return
 
-        # Run analytics on the captured file if enabled
-        if self.analytics_enabled:
+        annotations = {"metadata": capture_metadata}
+        # Run analytics on the captured file if enabled.
+        if analytics_enabled:
             _log.info(
                 f"Running analytics on the newly captured file {capture_file_path}"
             )
             # Run analytics before compression so we can process the pcap directly
             try:
-                self.process_analytics(capture_file_path)
+                analysis = self.process_analytics(
+                    capture_file_path, bacnet_ports=capture_metadata["capture"]["ports"]
+                )
+                capture_metadata["analysis"] = analysis["analysis"]
+                annotations.update(
+                    {
+                        "unicast_packet_count": analysis["unicast_packet_count"],
+                        "broadcast_packet_count": analysis["broadcast_packet_count"],
+                    }
+                )
             except Exception as exc:
                 trace = traceback.format_exc()
                 _log.error(f"Error in process_analytics: {trace}")
                 _log.error(f"Error processing analytics: {exc}")
+                capture_metadata["analysis"] = {"status": "failed"}
 
+        try:
+            save_annotations(capture_file_path, annotations)
+        except (OSError, ValueError, TypeError) as exc:
+            # Do not attach stale annotations if a capture filename was reused.
+            remove_annotations(capture_file_path)
+            _log.warning(
+                "Could not save capture annotations for %s: %s", capture_file_path, exc
+            )
         self.compress_capture_file(capture_file_path)  # Compress the capture file
         _log.info(f"Packet capture completed and {capture_file_path} compressed.")
 
-    def process_analytics(self, pcap_file_path: str) -> None:
+    def process_analytics(self, pcap_file_path: str, bacnet_ports=None) -> dict:
         """Analyze on a worker thread so capture and upload greenlets stay responsive."""
         with self.analytics_lock:
             if self.broadcast_addrs is None:
                 self.broadcast_addrs = get_local_broadcast()
-            ports = [self.ports] if isinstance(self.ports, int) else list(self.ports)
+            ports = bacnet_ports
+            if ports is None:
+                ports = (
+                    [self.ports] if isinstance(self.ports, int) else list(self.ports)
+                )
             results = gevent.get_hub().threadpool.apply(
                 process_pcap, (pcap_file_path, self.broadcast_addrs, ports)
             )
@@ -741,6 +836,40 @@ class PacketCapture(Agent):
                 results["packet_count"],
                 values["score"],
             )
+            # These counts describe logical BACnet destinations, including routed
+            # and BBMD-forwarded broadcasts, rather than Ethernet destination MACs.
+            destinations = results["dest_type_counter"]
+            return {
+                "unicast_packet_count": sum(
+                    destinations.get(name, 0)
+                    for name in (
+                        "LocalStation",
+                        "RemoteStation",
+                    )
+                ),
+                "broadcast_packet_count": sum(
+                    destinations.get(name, 0)
+                    for name in (
+                        "LocalBroadcast",
+                        "RemoteBroadcast",
+                        "GlobalBroadcast",
+                    )
+                ),
+                "analysis": {
+                    "status": "partial"
+                    if results["capture_stopped_early"]
+                    or results["skipped_frame_count"]
+                    else "completed",
+                    "processor": "ot-pcap-processor",
+                    "processor_version": package_version("ot-pcap-processor"),
+                    "packet_count_scope": "decoded_bacnet_ip_logical_destinations",
+                    "metrics": {
+                        name: value
+                        for name, value in values.items()
+                        if not name.startswith(("message_types/", "destination_types/"))
+                    },
+                },
+            }
 
     def grequests_exception_handler(self, request, exception):
         """

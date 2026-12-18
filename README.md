@@ -105,6 +105,36 @@ Optional VOLTTRON topics follow `{analytics_topic_prefix}/{gateway_name}/{metric
 The common discovery, Read Property, and Read Property Multiple names are preserved.
 Less common message types can use the Rust decoder's native names.
 
+## Capture upload metadata
+
+New captures send these multipart fields to Flightdeck alongside `file`:
+
+- `metadata`: a JSON object (within the API's 64 KiB limit) with `schema_version`,
+  agent version, capture interface/protocol/ports/filter, precise UTC start/end
+  times, requested and actual durations, and whether tcpdump exited cleanly.
+- `unicast_packet_count` and `broadcast_packet_count`: counts for this capture,
+  including zero, when analysis succeeds.
+
+`metadata.analysis` contains the processor name/version, analysis status, count
+scope, health scores, packet/device totals, and malformed/partial-capture diagnostics.
+The packet counts describe **decoded BACnet/IP logical destinations**. Local and
+remote stations count as unicast; local, remote, and global BACnet broadcasts count
+as broadcast, including broadcasts carried by a BBMD in an IP unicast packet.
+Non-BACnet traffic and undecodable frames are excluded. Partial analysis is marked
+`partial`; its counts describe only the PDUs that were decoded.
+
+When analysis is disabled or fails, capture settings/timing are still supplied,
+with analysis status `disabled` or `failed`; packet count fields are omitted.
+No credentials, bearer tokens, or upload URLs are included in metadata.
+
+Annotations are saved atomically beside the file as `<capture>.pcap.metadata.json`
+before the complete gzip file becomes visible to uploads. The sidecar survives
+retries and agent restarts and is removed with the file after a successful HTTP 201
+response. Existing queued captures without sidecars upload as before, without
+invented metadata from current settings. Unreadable or invalid sidecars produce a
+warning and fall back to a file-only upload. Capture filename collisions are skipped
+to preserve queued bytes and their annotations.
+
 ## Migration behavior
 
 The Rust reader supports PCAP and PCAPNG and does not retain individual packets.
@@ -148,6 +178,8 @@ message counts; it does not claim identical health scores or malformed-frame han
 ## Version History
 
 - 1.10.0:
+  - Send durable per-capture metadata and BACnet unicast/broadcast counts to Flightdeck.
+  - Publish gzip files atomically so uploads cannot read incomplete captures.
   - Use ot-pcap-processor native Rust decoding and aggregation in a worker thread.
   - Recognize configured BACnet ports and PCAPNG captures.
   - Configure OTLP endpoint and export interval; atomically replace gauge snapshots.
