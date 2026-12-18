@@ -55,8 +55,8 @@ def process_pcap(
 ) -> Dict[str, Any]:
     """Read a capture with the native analyzer, without retaining packet objects.
 
-    The legacy score's global-Who-Is penalty now counts Who-Is PDUs addressed to
-    the BACnet global broadcast. The native API does not expose instance ranges.
+    The legacy global-Who-Is penalty counts explicit instance range 0–4194303,
+    independently of destination addressing, using the native decoded bounds.
     Malformed frames are counted separately rather than logged with packet data.
     """
     broadcasts = set(broadcast_addrs)
@@ -94,7 +94,11 @@ def process_pcap(
             mapped = _MESSAGE_NAMES.get(service["name"] + "_response")
             if mapped:
                 segmented_acks[(native, mapped)] += 1
-        if name == "GlobalBroadcast" and service and service["name"] == "who_is":
+        if observation["who_is_range"] == {
+            "kind": "bounded",
+            "low_limit": 0,
+            "high_limit": 4194303,
+        }:
             # The key is used only to sum counts for the score.
             global_whois[observation["outer_source"]] += 1
 

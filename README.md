@@ -13,9 +13,9 @@ Use Python 3.9 or newer. Install the agent in the VOLTTRON environment:
 vctl install PacketCapture --agent-config PacketCapture/packet_capture/config --start
 ```
 
-The agent requires `ot-pcap-processor>=0.6.0,<0.7.0`, which introduces native Python
-bindings. Earlier CLI-only PyPI releases cannot be used. For a source install, use a
-v0.6.0 checkout in the same environment before installing the agent:
+The agent requires `ot-pcap-processor>=0.7.0,<0.8.0`, which provides native Python
+bindings and decoded Who-Is instance ranges. Earlier CLI-only PyPI releases cannot
+be used. For a source install, use a v0.7.0 checkout in the same environment before installing the agent:
 
 ```sh
 python -m pip install /path/to/ot-pcap-processor
@@ -143,10 +143,11 @@ responsive. Empty captures publish a complete zero snapshot. Invalid file header
 fail analysis without replacing the last successful snapshot. Recoverable malformed
 records are skipped; diagnostics mark captures that could only be read partially.
 
-The health scoring formula is retained, with one classification change: its
-additional global-Who-Is penalty counts Who-Is addressed to the BACnet global
-broadcast. The old decoder used explicit instance range 0–4194303, which is not
-exposed by the current native API. Scores can therefore differ for those requests.
+The health scoring formula is retained. With ot-pcap-processor 0.7.0, the
+additional global-Who-Is penalty again uses the original explicit instance range
+0–4194303, independently of local, remote, or global destination addressing.
+Unbounded, limited-range, and malformed Who-Is requests do not trigger that extra
+penalty. This replaces the destination-based workaround used with processor 0.6.0.
 Device discovery follows the Rust analyzer's device-ID deduplication. Segmented
 APDUs are classified without reassembly; decoder differences can change counts for
 malformed or previously unsupported traffic.
@@ -184,7 +185,7 @@ message counts; it does not claim identical health scores or malformed-frame han
   - Recognize configured BACnet ports and PCAPNG captures.
   - Configure OTLP endpoint and export interval; atomically replace gauge snapshots.
   - Fix empty-capture scores and zero stale message counts after each capture.
-  - Add malformed/partial-capture diagnostics; document global-Who-Is score classification.
+  - Add malformed/partial-capture diagnostics; use processor 0.7.0 Who-Is bounds to preserve legacy scoring.
 
 - 1.9.4:
   - Add 0–15 seconds of random jitter to the five-minute upload timeout cooldown

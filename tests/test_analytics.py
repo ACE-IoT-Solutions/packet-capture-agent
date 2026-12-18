@@ -79,13 +79,13 @@ def test_iam_discovery(tmp_path):
     assert result["traffic_type_counter"] == {"IAmRequest": 1}
 
 
-def test_global_whois_penalty_uses_logical_destination(tmp_path):
+def test_global_whois_destination_alone_does_not_trigger_extra_penalty(tmp_path):
     # Global DNET with no DADR, followed by hop count.
     frame = bacnet_frame(npdu=b"\x01\x20\xff\xff\x00\xff")
     result = process_pcap(write_pcap(tmp_path / "global.pcap", [frame]), [])
     assert result["dest_type_counter"] == {"GlobalBroadcast": 1}
-    assert sum(result["global_whois"].values()) == 1
-    assert scores(result)["total_score"] == 40
+    assert sum(result["global_whois"].values()) == 0
+    assert scores(result)["total_score"] == 70
 
 
 def test_ip_broadcast_override(tmp_path):
@@ -120,3 +120,25 @@ def test_segmented_read_property_ack_keeps_dashboard_name(tmp_path):
     )
     result = process_pcap(write_pcap(tmp_path / "segmented.pcap", [frame]), [])
     assert result["traffic_type_counter"] == {"ReadPropertyACK": 1}
+
+
+@pytest.mark.parametrize("npdu", [b"\x01\x00", b"\x01\x20\xff\xff\x00\xff"])
+@pytest.mark.parametrize(
+    "parameters, expected",
+    [
+        (b"\x09\x00\x1b\x3f\xff\xff", 1),  # explicit full instance range
+        (b"", 0),  # absent bounds retain the original scoring behavior
+        (b"\x09\x0a\x19\x14", 0),  # limited range 10–20
+        (b"\x09\x00", 0),  # malformed: missing upper bound
+    ],
+)
+def test_whois_penalty_uses_decoded_bounds_independently_of_destination(
+    tmp_path,
+    npdu,
+    parameters,
+    expected,
+):
+    frame = bacnet_frame(b"\x10\x08" + parameters, npdu=npdu)
+    result = process_pcap(write_pcap(tmp_path / "whois-range.pcap", [frame]), [])
+    assert sum(result["global_whois"].values()) == expected
+    assert scores(result)["total_score"] == (40 if expected else 70)
