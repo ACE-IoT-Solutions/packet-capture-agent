@@ -1,154 +1,152 @@
-"""
-Analytics module for the Packet Capture agent.
+"""Rust-backed PCAP/PCAPNG analysis with the agent's BACnet metric names.
 
-This module provides functions for analyzing BACnet packet captures (pcap files),
-extracting network metrics, and generating performance scores. It's integrated
-directly into the agent to avoid external dependencies.
+Destination classification and segmented-ACK naming cross the Python observation callback. Packet
+reading, protocol decoding, source counts, edges and discovery run in Rust.
 """
 
-from collections import defaultdict
-from typing import Any, Dict, Generator, List, Tuple, Union
 import logging
-import binascii
+from collections import Counter
+from typing import Any, Dict, List, Tuple
 
 import netifaces as ni
-from scapy.all import PcapReader
-from .bp_analytics import decode_packet
-from bacpypes.apdu import IAmRequest, WhoIsRequest
-from bacpypes.debugging import xtob
-from bacpypes.pdu import PDU, Address, GlobalBroadcast, LocalBroadcast, RemoteStation
+from ot_pcap_processor import Analyzer
 
 _log = logging.getLogger(__name__)
 
+# Keep existing dashboard and VOLTTRON topic names for common services.
+_MESSAGE_NAMES = {
+    "i_am": "IAmRequest",
+    "i_have": "IHaveRequest",
+    "who_is": "WhoIsRequest",
+    "who_has": "WhoHasRequest",
+    "unconfirmed_cov_notification": "UnconfirmedCOVNotificationRequest",
+}
+for _service, _name in (
+    ("read_property", "ReadProperty"),
+    ("read_property_multiple", "ReadPropertyMultiple"),
+    ("write_property", "WriteProperty"),
+    ("write_property_multiple", "WritePropertyMultiple"),
+    ("confirmed_cov_notification", "ConfirmedCOVNotification"),
+):
+    _MESSAGE_NAMES[_service + "_request"] = _name + "Request"
+    _MESSAGE_NAMES[_service + "_response"] = _name + "ACK"
 
-def iterate_bacnet_packets(pcap_path: str) -> Generator:
-    """Iterates through a pcap file and yields decoded BACnet packets.
 
-    Args:
-        pcap_path: Path to the PCAP file to process
-    Yields:
-        Decoded BACnet APDU objects with valid source and destination addresses
+def _message_name(name):
+    if name in _MESSAGE_NAMES:
+        return _MESSAGE_NAMES[name]
+    if name.endswith("_error"):
+        return "Error"
+    if name.startswith("network_NetworkMessageType::"):
+        return "".join(part.title() for part in name.split("::", 1)[1].split("_"))
+    if name.startswith("Reject "):
+        return "RejectPDU"
+    if name.startswith("Abort "):
+        return "AbortPDU"
+    if name in ("apdu_2", "apdu_4"):
+        return {"apdu_2": "SimpleAckPDU", "apdu_4": "SegmentAckPDU"}[name]
+    if name.startswith("unconfirmed_"):
+        return "UnconfirmedRequestPDU"
+    return name
+
+
+def process_pcap(
+    pcap_path: str, broadcast_addrs: List[str], bacnet_ports=None
+) -> Dict[str, Any]:
+    """Read a capture with the native analyzer, without retaining packet objects.
+
+    The legacy global-Who-Is penalty counts explicit instance range 0–4194303,
+    independently of destination addressing, using the native decoded bounds.
+    Malformed frames are counted separately rather than logged with packet data.
     """
-    # Read the pcap file
-    with PcapReader(pcap_path) as pcap_reader:
-        # Decode packets using bacpypes
-        for packet in pcap_reader:
-            try:
-                bp_apdu = decode_packet(packet.original)
-                # Only yield packets with valid source and destination addresses
-                if bp_apdu.pduSource and bp_apdu.pduDestination:
-                    yield bp_apdu
-            except Exception as e:
-                # Skip packets that can't be processed
-                _log.error(f"Error decoding packet: {e} data: {packet.original.hex()}")
-                continue
+    broadcasts = set(broadcast_addrs)
+    destinations = Counter()
+    global_whois = Counter()
+    segmented_acks = Counter()
 
-
-def process_pcap(pcap_path: str, broadcast_addrs: List[str]) -> Dict[str, Any]:
-    """Process a pcap file and return a dictionary of traffic statistics.
-
-    This function analyzes a BACnet packet capture file and generates comprehensive statistics about
-    the network traffic, including device relationships, message types, and broadcast patterns.
-
-    Args:
-        pcap_path: Path to the PCAP file to process
-        broadcast_addrs: List of broadcast addresses to identify in the capture
-
-    Returns:
-        A dictionary containing various traffic statistics and device mappings:
-        - traffic_counter: Counter for traffic between node pairs
-        - traffic_type_counter: Counter for different BACnet message types
-        - dest_type_counter: Counter for destination address types
-        - broadcast_src: Counter for sources of broadcast messages
-        - global_whois: Counter for global Who-Is requests by source
-        - address_map: Mapping from BACnet addresses to device IDs
-        - reverse_address_map: Mapping from device IDs to BACnet addresses
-        - packet_count: Total number of valid packets processed
-    """
-    packet_count = 0
-    
-    # Initialize counters and mappings
-    traffic_counter: Dict[Tuple[str, str], int] = defaultdict(
-        int
-    )  # Count traffic between source-destination pairs
-    traffic_type_counter: Dict[str, int] = defaultdict(
-        int
-    )  # Count messages by BACnet message type
-    dest_type_counter: Dict[str, int] = defaultdict(
-        int
-    )  # Count by destination type (broadcast, unicast, etc.)
-    broadcast_src: Dict[str, int] = defaultdict(
-        int
-    )  # Track sources of broadcast messages
-    global_whois: Dict[str, int] = defaultdict(
-        int
-    )  # Track sources of global Who-Is requests
-    address_map = {}  # Map BACnet addresses to device IDs
-    reverse_address_map = {}  # Map device IDs to BACnet addresses
-
-    # Read the pcap file
-    
-    for bp_apdu in iterate_bacnet_packets(pcap_path):
-        try:
-            # Assemble and decode the packet
-            src_addr = bp_apdu.pduSource
-            dest_addr = bp_apdu.pduDestination
-            packet_count += 1
-        except Exception as e:
-            continue
-
-        # Process I-Am requests to build address maps
-        if issubclass(bp_apdu.__class__, IAmRequest):
-            # Map the BACnet address to the device ID
-            address_map[str(bp_apdu.pduSource)] = bp_apdu.iAmDeviceIdentifier[1]
-            reverse_address_map[bp_apdu.iAmDeviceIdentifier[1]] = str(
-                bp_apdu.pduSource
-            )
-
-        # Identify and count global Who-Is requests
-        if issubclass(bp_apdu.__class__, WhoIsRequest):
-            # A global Who-Is has the full possible device range (0 to 4194303)
-            if (
-                bp_apdu.deviceInstanceRangeLowLimit == 0
-                and bp_apdu.deviceInstanceRangeHighLimit == 4194303
-            ):
-                global_whois[str(bp_apdu.pduSource)] += 1
-
-        # Count traffic between specific source-destination pairs
-        traffic_counter[(str(src_addr), str(dest_addr))] += 1
-
-        # Count by message type (class name)
-        traffic_type_counter[bp_apdu.__class__.__name__] += 1
-
-        # Categorize and count destination address types
-        if issubclass(dest_addr.__class__, GlobalBroadcast):
-            dest_type_counter[GlobalBroadcast.__name__] += 1
-            broadcast_src[str(src_addr)] += 1  # Track broadcast sources
-        elif issubclass(dest_addr.__class__, LocalBroadcast):
-            dest_type_counter[LocalBroadcast.__name__] += 1
-            broadcast_src[str(src_addr)] += 1  # Track broadcast sources
-        elif issubclass(dest_addr.__class__, RemoteStation):
-            dest_type_counter[RemoteStation.__name__] += 1
-        elif (
-            issubclass(dest_addr.__class__, Address)
-            and str(dest_addr.addrBroadcastTuple[0]) in broadcast_addrs
-        ):
-            # Handle broadcasts using standard IP addresses
-            dest_type_counter[LocalBroadcast.__name__] += 1
-            broadcast_src[str(src_addr)] += 1  # Track broadcast sources
+    def observe(event):
+        if event["kind"] != "bacnet_ip":
+            return
+        observation = event["observation"]
+        destination = observation["destination"]
+        kind = destination["kind"]
+        if kind == "station":
+            if destination["network"] is not None:
+                name = "RemoteStation"
+            else:
+                mac = destination["mac"]
+                ip = ".".join(map(str, mac[:4])) if len(mac) == 6 else None
+                name = "LocalBroadcast" if ip in broadcasts else "LocalStation"
         else:
-            dest_type_counter[dest_addr.__class__.__name__] += 1
+            name = {
+                "local_broadcast": "LocalBroadcast",
+                "remote_broadcast": "RemoteBroadcast",
+                "global_broadcast": "GlobalBroadcast",
+            }[kind]
+        destinations[name] += 1
+        service = observation["service"]
+        if (
+            observation["message_kind"]["kind"] == "complex_ack"
+            and observation["segmentation"]["segmented"]
+            and service
+        ):
+            native = "apdu_3"
+            mapped = _MESSAGE_NAMES.get(service["name"] + "_response")
+            if mapped:
+                segmented_acks[(native, mapped)] += 1
+        if observation["who_is_range"] == {
+            "kind": "bounded",
+            "low_limit": 0,
+            "high_limit": 4194303,
+        }:
+            # The key is used only to sum counts for the score.
+            global_whois[observation["outer_source"]] += 1
 
-    # Return comprehensive statistics dictionary
+    analyzer = Analyzer(bacnet_ports=bacnet_ports, modbus_ports=[])
+    analyzer.read_capture(pcap_path, on_observation=observe)
+    summary = analyzer.summary()
+    messages = Counter()
+    broadcast_src = Counter()
+    for source in summary["sources"]:
+        if source["protocol"] != "bacnet":
+            continue
+        for name, count in source["messages"].items():
+            messages[_message_name(name)] += count
+        if source["broadcasts"]:
+            broadcast_src[source["address"]] += source["broadcasts"]
+    for (native, mapped), count in segmented_acks.items():
+        messages[native] -= count
+        if messages[native] == 0:
+            del messages[native]
+        messages[mapped] += count
+    address_map = {
+        device["address"]: device["instance"] for device in summary["devices"]
+    }
+    if summary["skipped_frames"] or summary["capture_stopped_early"]:
+        _log.warning(
+            "Capture analysis skipped %s frames; stopped early: %s; reasons: %s",
+            summary["skipped_frames"],
+            summary["capture_stopped_early"],
+            summary["skip_reasons"],
+        )
     return {
-        "traffic_counter": traffic_counter,
-        "traffic_type_counter": traffic_type_counter,
-        "dest_type_counter": dest_type_counter,
+        "traffic_counter": {
+            (edge["source"], edge["destination"]): edge["count"]
+            for edge in summary["edges"]
+            if edge["protocol"] == "bacnet"
+        },
+        "traffic_type_counter": messages,
+        "dest_type_counter": destinations,
         "broadcast_src": broadcast_src,
         "global_whois": global_whois,
         "address_map": address_map,
-        "reverse_address_map": reverse_address_map,
-        "packet_count": packet_count,
+        "reverse_address_map": {
+            device: address for address, device in address_map.items()
+        },
+        "packet_count": sum(messages.values()),
+        "malformed_packet_count": summary["malformed_packets"],
+        "skipped_frame_count": summary["skipped_frames"],
+        "capture_stopped_early": summary["capture_stopped_early"],
     }
 
 
@@ -186,6 +184,7 @@ def generate_scores(
     if total_traffic == 0:
         return {
             "total_score": 0.0,
+            "broadcast_ratio": 0.0,
             "local_broadcast_ratio": 0.0,
             "remote_station_ratio": 0.0,
             "whois_ratio": 0.0,
@@ -194,15 +193,9 @@ def generate_scores(
         }
 
     # Calculate ratios of different address types
-    global_broadcast_ratio = (
-        dest_type_counter.get(GlobalBroadcast.__name__, 0) / total_traffic
-    )
-    local_broadcast_ratio = (
-        dest_type_counter.get(LocalBroadcast.__name__, 0) / total_traffic
-    )
-    remote_station_ratio = (
-        dest_type_counter.get(RemoteStation.__name__, 0) / total_traffic
-    )
+    global_broadcast_ratio = dest_type_counter.get("GlobalBroadcast", 0) / total_traffic
+    local_broadcast_ratio = dest_type_counter.get("LocalBroadcast", 0) / total_traffic
+    remote_station_ratio = dest_type_counter.get("RemoteStation", 0) / total_traffic
 
     # Calculate ratios for specific message types
     whois_ratio = (
@@ -248,7 +241,7 @@ def generate_scores(
 
     # Penalize very chatty devices
     if device_traffic > 100:
-        score -= 5 + ((device_traffic / 100))
+        score -= 5 + (device_traffic / 100)
 
     # Penalize poor Read Property response rates (should be above 98%)
     if prop_acked_ratio < 0.98:
