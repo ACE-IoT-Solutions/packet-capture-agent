@@ -1,2 +1,4 @@
-scapy==2.7.0
+ot-pcap-processor>=0.6.0,<0.7.0
 netifaces==0.11.0
+opentelemetry-sdk>=1.23.0
+opentelemetry-exporter-otlp-proto-http>=1.23.0

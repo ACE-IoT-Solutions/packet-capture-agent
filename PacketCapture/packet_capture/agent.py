@@ -10,7 +10,7 @@ Process packet captures to extract network performance metrics and statistics
 Publish analytics results to VOLTTRON message bus
 
 """
- # pylint: disable=C0413
+# pylint: disable=C0413
 
 __docformat__ = "reStructuredText"
 
@@ -29,12 +29,6 @@ from typing import Dict, Type, Union
 import gevent
 import grequests
 from requests.exceptions import Timeout
-from opentelemetry import metrics as otel_metrics
-from opentelemetry.metrics import Observation
-from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
-from opentelemetry.sdk.resources import Resource
 import volttron.platform.jsonapi as json
 from gevent import subprocess
 from volttron.platform.agent import utils
@@ -45,13 +39,14 @@ utils.setup_logging()
 _log = logging.getLogger(__name__)
 _log.info("setup logging")
 # Import local analytics module
+from packet_capture.metrics import OtlpMetrics
 from packet_capture.analytics import (
     generate_scores,
     get_local_broadcast,
     process_pcap,
 )
 
-__version__ = "1.9.4"
+__version__ = "1.10.0"
 
 
 def packet_capture(config_path, **kwargs):
@@ -97,6 +92,8 @@ class PacketCapture(Agent):
             "client": "client",  # Default client ID
             "site": "site",  # Default site ID
             "analytics_enabled": True,
+            "otlp_metrics_endpoint": None,
+            "otlp_export_interval": 30,
             "publish_to_volttron": False,
             "analytics_topic_prefix": None,  # Will be auto-generated if None
         }
@@ -144,10 +141,14 @@ class PacketCapture(Agent):
         # Cache for broadcast addresses
         self.broadcast_addrs = None
 
-        self._meter_provider = None
-        self._meter = None
-        self._otlp_metrics = {}
-        self._metric_store: Dict[str, tuple] = {}
+        self._otlp_publisher = None
+        self._metric_snapshot = {}
+        self.otlp_metrics_endpoint = config.get(
+            "otlp_metrics_endpoint", self.default_config["otlp_metrics_endpoint"]
+        )
+        self.otlp_export_interval = config.get(
+            "otlp_export_interval", self.default_config["otlp_export_interval"]
+        )
 
         self.captures: Dict[str, any] = {}
         self.upload_lock = gevent.lock.BoundedSemaphore()
@@ -178,6 +179,16 @@ class PacketCapture(Agent):
             try:
                 _log.debug(contents)
                 config = contents
+                self._configure_otlp(
+                    config.get(
+                        "otlp_metrics_endpoint",
+                        self.default_config["otlp_metrics_endpoint"],
+                    ),
+                    config.get(
+                        "otlp_export_interval",
+                        self.default_config["otlp_export_interval"],
+                    ),
+                )
 
                 # Update agent parameters with new config
                 self.capture_duration = config.get(
@@ -247,7 +258,7 @@ class PacketCapture(Agent):
                             f"{self.analytics_topic_prefix}"
                         )
                     _log.info(
-                        f"Pushing OTLP metrics to http://localhost:4318/v1/metrics"
+                        f"Pushing OTLP metrics to {self.otlp_metrics_endpoint or 'the OTEL configured endpoint'}"
                         f" with labels client={self.client}, site={self.site}, gateway={self.gateway_name}"
                     )
 
@@ -307,49 +318,52 @@ class PacketCapture(Agent):
         else:
             _log.info(f"Using existing capture directory: {capture_path}")
 
-    def publish_metric(self, metric_name: str, value: Union[float, int, str]) -> None:
-        """
-        Publishes a metric based on the configured methods (VOLTTRON message bus and/or OTLP).
-
-        Args:
-            metric_name: The name of the metric (will be appended to the topic base)
-            value: The value to publish
-        """
+    def publish_metrics(self, values):
+        """Publish one completed capture to VOLTTRON and the OTLP snapshot."""
+        self._metric_snapshot = dict(values)
+        if self._otlp_publisher is not None:
+            self._otlp_publisher.publish(
+                values,
+                {
+                    "client": self.client,
+                    "site": self.site,
+                    "host": self.gateway_name,
+                },
+            )
         if self.publish_to_volttron:
             topic_base = f"{self.analytics_topic_prefix}/{self.gateway_name}"
-            topic = f"{topic_base}/{metric_name}"
-            self.vip.pubsub.publish("pubsub", topic, value)
-            _log.debug(f"Published metric to VOLTTRON: {topic} = {value}")
+            for name, value in values.items():
+                self.vip.pubsub.publish("pubsub", f"{topic_base}/{name}", value)
 
-        if self._meter is None:
-            return
-
-        try:
-            numeric_value = float(value)
-        except (ValueError, TypeError):
-            _log.warning(f"Skipping non-numeric metric: {metric_name}={value}")
-            return
-
-        otel_name = f"bacnet_{metric_name.replace('/', '_')}"
-        attrs = {"client": self.client, "site": self.site, "host": self.gateway_name}
-
-        # Store the latest value — the observable gauge callback reads this on every
-        # 30-second collection cycle, keeping the metric alive in Mimir between captures.
-        self._metric_store[otel_name] = (numeric_value, attrs)
-
-        if otel_name not in self._otlp_metrics:
-            def make_callback(name: str):
-                def callback(options):
-                    if name in self._metric_store:
-                        v, a = self._metric_store[name]
-                        yield Observation(v, a)
-                return callback
-
-            self._otlp_metrics[otel_name] = self._meter.create_observable_gauge(
-                otel_name,
-                callbacks=[make_callback(otel_name)],
-                description=f"BACnet metric: {metric_name}",
+    def _configure_otlp(self, endpoint, interval):
+        if (
+            not isinstance(interval, (int, float))
+            or isinstance(interval, bool)
+            or interval <= 0
+        ):
+            raise ValueError("otlp_export_interval must be a positive number")
+        changed = (endpoint, interval) != (
+            self.otlp_metrics_endpoint,
+            self.otlp_export_interval,
+        )
+        if changed and self._otlp_publisher is not None:
+            replacement = OtlpMetrics(
+                self.core.identity, __version__, endpoint, interval
             )
+            if self._metric_snapshot:
+                replacement.publish(
+                    self._metric_snapshot,
+                    {
+                        "client": self.client,
+                        "site": self.site,
+                        "host": self.gateway_name,
+                    },
+                )
+            previous = self._otlp_publisher
+            self._otlp_publisher = replacement
+            previous.shutdown()
+        self.otlp_metrics_endpoint = endpoint
+        self.otlp_export_interval = interval
 
     def _stop_periodic_tasks(self):
         """
@@ -472,9 +486,7 @@ class PacketCapture(Agent):
         """
         config = self.get_default_config_from_agent_file()
         url = config.get("url", "https://flightdeck.tail8c70f.ts.net")
-        return (
-            f"{url}/api/gateways/{self.gateway_slug}/pcap"
-        )
+        return f"{url}/api/gateways/{self.gateway_slug}/pcap"
 
     def update_api_key_from_config(self) -> bool:
         """
@@ -500,7 +512,7 @@ class PacketCapture(Agent):
         with self.upload_lock:
             for file_path in glob.glob(f"{self.get_agent_data_path()}/*.pcap.gz"):
                 file_name = os.path.basename(file_path)
-                gevent.sleep(2) # Rate limit uploading to API
+                gevent.sleep(2)  # Rate limit uploading to API
                 _log.debug(f"uploading to API... {self.api_url} {file_name=}")
                 with open(file_path, "rb") as file:
                     filedata = file.read()
@@ -515,9 +527,7 @@ class PacketCapture(Agent):
                         [request], exception_handler=self.grequests_exception_handler
                     )[0]
                     if response is None:
-                        _log.error(
-                            "Failed to get a response from the API"
-                        )
+                        _log.error("Failed to get a response from the API")
                         self.vip.health.set_status(
                             STATUS_BAD, "Failed to get a response from the API"
                         )
@@ -593,7 +603,9 @@ class PacketCapture(Agent):
         if self.interface:
             command += ["-i", self.interface]
 
-        _log.info(f"capturing packets on ports {ports_str} for {self.capture_duration}s")
+        _log.info(
+            f"capturing packets on ports {ports_str} for {self.capture_duration}s"
+        )
         try:
             this_capture = subprocess.Popen(
                 args=command,
@@ -609,10 +621,12 @@ class PacketCapture(Agent):
             retcode = this_capture.wait(timeout=10)
             if retcode not in (0, -2):  # 0 = clean exit, -2 = SIGINT (expected)
                 _log.error(f"tcpdump command failed with return code {retcode}")
-                self.vip.health.set_status(STATUS_BAD, f"tcpdump command failed with return code {retcode}")
+                self.vip.health.set_status(
+                    STATUS_BAD, f"tcpdump command failed with return code {retcode}"
+                )
                 if this_capture.stdout is not None:
                     _log.error(
-                        f"tcpdump command output: {this_capture.stdout.read().decode( 'utf-8')}"
+                        f"tcpdump command output: {this_capture.stdout.read().decode('utf-8')}"
                     )
                 if this_capture.stderr is not None:
                     _log.error(
@@ -624,13 +638,17 @@ class PacketCapture(Agent):
             this_capture.kill()
             this_capture.wait()
             _log.info("tcpdump process force-killed.")
-            self.vip.health.set_status(STATUS_BAD, "tcpdump did not exit cleanly after SIGINT")
+            self.vip.health.set_status(
+                STATUS_BAD, "tcpdump did not exit cleanly after SIGINT"
+            )
         except Exception as error:
             if hasattr(error, "stderr"):
                 _log.error(f"cannot execute tcpdump command: {error} - {error.stderr}")
             else:
                 _log.error(f"cannot execute tcpdump command {error}")
-            self.vip.health.set_status(STATUS_BAD, f"cannot execute tcpdump command: {error}")
+            self.vip.health.set_status(
+                STATUS_BAD, f"cannot execute tcpdump command: {error}"
+            )
             return
         else:
             _log.info("tcpdump command completed successfully.")
@@ -664,77 +682,65 @@ class PacketCapture(Agent):
         _log.info(f"Packet capture completed and {capture_file_path} compressed.")
 
     def process_analytics(self, pcap_file_path: str) -> None:
-        """
-        Process a specific pcap file using bp-pcap-tools and publish metrics.
-
-        This method processes a pcap file using the bp-pcap-tools library
-        and publishes metrics to the VOLTTRON message bus.
-
-        Args:
-            pcap_file_path: Path to the pcap file to process
-        """
-
-        try:
-            # Initialize broadcast addresses if needed
+        """Analyze on a worker thread so capture and upload greenlets stay responsive."""
+        with self.analytics_lock:
             if self.broadcast_addrs is None:
                 self.broadcast_addrs = get_local_broadcast()
-                _log.info(f"Detected broadcast addresses: {self.broadcast_addrs}")
-
-            # Process the pcap file
-            _log.info(f"Processing pcap file for analytics: {pcap_file_path}")
-            results = process_pcap(pcap_file_path, self.broadcast_addrs)
-            # _log.debug( f"Processed results: {results}")
-
-            # Generate network scores
+            ports = [self.ports] if isinstance(self.ports, int) else list(self.ports)
+            results = gevent.get_hub().threadpool.apply(
+                process_pcap, (pcap_file_path, self.broadcast_addrs, ports)
+            )
             scores = generate_scores(
                 results["traffic_counter"],
                 results["traffic_type_counter"],
                 results["dest_type_counter"],
                 results["global_whois"],
             )
-
-            # Publish metrics
-
-            # Publish overall network score
-            self.publish_metric("score", scores["total_score"])
-
-            # Publish component scores
-            self.publish_metric("broadcast_ratio", scores["broadcast_ratio"])
-            self.publish_metric(
-                "local_broadcast_ratio", scores["local_broadcast_ratio"]
+            values = {"score": scores.pop("total_score"), **scores}
+            values.update(
+                {
+                    "packet_count": results["packet_count"],
+                    "device_count": len(results["address_map"]),
+                    "malformed_packet_count": results["malformed_packet_count"],
+                    "skipped_frame_count": results["skipped_frame_count"],
+                    "capture_stopped_early": int(results["capture_stopped_early"]),
+                }
             )
-            self.publish_metric("remote_station_ratio", scores["remote_station_ratio"])
-            self.publish_metric("whois_ratio", scores["whois_ratio"])
-            self.publish_metric("prop_acked_ratio", scores["prop_acked_ratio"])
-            self.publish_metric("props_acked_ratio", scores["props_acked_ratio"])
-
-            # Publish traffic statistics
-            self.publish_metric("packet_count", results["packet_count"])
-            self.publish_metric("device_count", len(results["address_map"]))
-
-            # Publish message type counts — ensure known types always exist in Mimir
-            # even if they didn't appear in this capture, so the Acked State panel
-            # can find them for its count() > 0 gating condition.
-            known_msg_types = {
-                "ReadPropertyACK", "ReadPropertyMultipleACK",
-                "ReadPropertyRequest", "ReadPropertyMultipleRequest",
-                "WhoIsRequest", "WhoHasRequest",
-            }
-            for msg_type in known_msg_types - results["traffic_type_counter"].keys():
-                self.publish_metric(f"message_types/{msg_type}", 0)
-            for msg_type, count in results["traffic_type_counter"].items():
-                self.publish_metric(f"message_types/{msg_type}", count)
-
-            # Publish destination type counts
-            for dest_type, count in results["dest_type_counter"].items():
-                self.publish_metric(f"destination_types/{dest_type}", count)
-
+            messages = dict.fromkeys(
+                (
+                    "ReadPropertyACK",
+                    "ReadPropertyMultipleACK",
+                    "ReadPropertyRequest",
+                    "ReadPropertyMultipleRequest",
+                    "WhoIsRequest",
+                    "WhoHasRequest",
+                ),
+                0,
+            )
+            messages.update(results["traffic_type_counter"])
+            values.update(
+                {f"message_types/{name}": count for name, count in messages.items()}
+            )
+            values.update(
+                {
+                    f"destination_types/{name}": results["dest_type_counter"].get(
+                        name, 0
+                    )
+                    for name in (
+                        "GlobalBroadcast",
+                        "LocalBroadcast",
+                        "RemoteBroadcast",
+                        "RemoteStation",
+                        "LocalStation",
+                    )
+                }
+            )
+            self.publish_metrics(values)
             _log.info(
-                f"Published analytics with overall score: {scores['total_score']}"
+                "Published Rust analytics: %s packets, score %s",
+                results["packet_count"],
+                values["score"],
             )
-
-        except Exception as exc:
-            _log.error(f"Error processing analytics: {exc}")
 
     def grequests_exception_handler(self, request, exception):
         """
@@ -745,7 +751,9 @@ class PacketCapture(Agent):
         if isinstance(exception, Timeout):
             cooldown = 300 + uniform(0, 15)
             self.upload_retry_after = monotonic() + cooldown
-            _log.warning("Upload timed out; pausing uploads for %.1f seconds.", cooldown)
+            _log.warning(
+                "Upload timed out; pausing uploads for %.1f seconds.", cooldown
+            )
 
     @Core.receiver("onstart")
     def onstart(self, sender, **kwargs):
@@ -757,12 +765,15 @@ class PacketCapture(Agent):
 
         Usually not needed if using the configuration store.
         """
-        _exporter = OTLPMetricExporter(endpoint="http://localhost:4318/v1/metrics")
-        _reader = PeriodicExportingMetricReader(_exporter, export_interval_millis=30_000)
-        self._meter_provider = MeterProvider(metric_readers=[_reader], resource=Resource.create({"service.name": self.core.identity}))
-        otel_metrics.set_meter_provider(self._meter_provider)
-        self._meter = self._meter_provider.get_meter("ace.packet_capture", version=__version__)
-        _log.info("OTLP metrics publisher started, pushing to http://localhost:4318/v1/metrics")
+        self._otlp_publisher = OtlpMetrics(
+            self.core.identity,
+            __version__,
+            self.otlp_metrics_endpoint,
+            self.otlp_export_interval,
+        )
+        if self._metric_snapshot:
+            self.publish_metrics(self._metric_snapshot)
+        _log.info("OTLP metrics publisher started")
         _log.info("Agent starting, waiting for configuration to be loaded. ")
 
         # Initialize data directory
@@ -779,8 +790,8 @@ class PacketCapture(Agent):
         """
         _log.info("Agent is stopping. Cancelling periodic tasks...")
         self._stop_periodic_tasks()
-        if self._meter_provider is not None:
-            self._meter_provider.shutdown()
+        if self._otlp_publisher is not None:
+            self._otlp_publisher.shutdown()
 
 
 def main():

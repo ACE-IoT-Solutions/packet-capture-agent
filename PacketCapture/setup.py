@@ -1,3 +1,6 @@
+import ast
+from pathlib import Path
+
 from setuptools import find_packages, setup
 
 MAIN_MODULE = "agent"
@@ -6,10 +9,19 @@ MAIN_MODULE = "agent"
 packages = find_packages(".")
 agent_package = "packet_capture"
 
-# Find the version number from the main module
+# Read metadata without importing VOLTTRON or native runtime dependencies.
+
 agent_module = agent_package + "." + MAIN_MODULE
-_temp = __import__(agent_module, globals(), locals(), ["__version__"], 0)
-__version__ = _temp.__version__
+module = ast.parse((Path(__file__).parent / agent_package / "agent.py").read_text())
+__version__ = next(
+    ast.literal_eval(node.value)
+    for node in module.body
+    if isinstance(node, ast.Assign)
+    and any(
+        isinstance(target, ast.Name) and target.id == "__version__"
+        for target in node.targets
+    )
+)
 
 # Setup
 setup(
@@ -19,14 +31,12 @@ setup(
     author_email="cristian@aceiotsolutions.com",
     install_requires=[
         "volttron",
-        "scapy",
-        "bacpypes>=0.16.7,<0.20.0",
+        "ot-pcap-processor>=0.6.0,<0.7.0",
         "netifaces",
-        "networkx",
-        "pyvis",
         "opentelemetry-sdk>=1.23.0",
         "opentelemetry-exporter-otlp-proto-http>=1.23.0",
     ],
+    python_requires=">=3.9",
     packages=packages,
     package_data={agent_package: ["config"]},
     entry_points={

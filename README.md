@@ -1,16 +1,39 @@
 # Packet Capture Agent
 
-A VOLTTRON agent that captures network packets on a configurable protocol and port list and optionally uploads them to an API.
+A VOLTTRON agent that captures BACnet/IP traffic, uploads compressed captures, and
+publishes network metrics through OTLP/HTTP and optionally the VOLTTRON bus.
+Packet decoding and aggregate counters use the Rust `ot-pcap-processor` library's
+native Python bindings. Capture scheduling and upload behavior remain in VOLTTRON.
+
+## Install
+
+Use Python 3.9 or newer. Install the agent in the VOLTTRON environment:
+
+```sh
+vctl install PacketCapture --agent-config PacketCapture/packet_capture/config --start
+```
+
+The agent requires `ot-pcap-processor>=0.6.0,<0.7.0`, which introduces native Python
+bindings. Earlier CLI-only PyPI releases cannot be used. For a source install, use a
+v0.6.0 checkout in the same environment before installing the agent:
+
+```sh
+python -m pip install /path/to/ot-pcap-processor
+```
+
+Published wheels require no Rust toolchain. Building the processor from source
+requires Rust 1.96.1 or newer. `tcpdump` and its capture permissions are still required.
+Scapy, BACpypes, networkx, and pyvis are no longer agent dependencies.
 
 ## Configuration
 
-This agent uses the VOLTTRON config store for configuration. You can add or update the configuration with:
+Store configuration with:
 
-```
-vctl config store <agent_vip_identity> config <path_to_config_file> --json
+```sh
+vctl config store <agent_vip_identity> config <config_file> --json
 ```
 
-### Example Configuration
+Example:
 
 ```json
 {
@@ -22,102 +45,115 @@ vctl config store <agent_vip_identity> config <path_to_config_file> --json
   "protocol": "UDP",
   "ports": [47808, 47809],
   "jwt": "your_api_key",
-  "api_url": "https://app.visualbacnet.com/api/v2/upload",
-  "gateway_name": "my-gateway",
+  "gateway": "gateway-slug",
   "client": "acme",
   "site": "headquarters",
   "analytics_enabled": true,
-  "publish_to_volttron": true,
+  "publish_to_volttron": false,
   "analytics_topic_prefix": null,
-  "prometheus_enabled": true,
-  "prometheus_metrics_path": "/var/lib/node_exporter/textfile_collector"
+  "otlp_metrics_endpoint": "http://localhost:4318/v1/metrics",
+  "otlp_export_interval": 30
 }
 ```
 
-### Configuration Options
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `capture_duration` | 300 | Capture length in seconds |
+| `capture_interval` | 3600 | Seconds between captures |
+| `upload_interval` | 60 | Seconds between upload checks |
+| `interface` | null | Interface passed to tcpdump; null uses its default |
+| `capture_path` | `/var/lib/volttron/packet_captures` | Capture storage directory |
+| `protocol` | `UDP` | Capture protocol |
+| `ports` | 47808 | Capture ports and ports recognized as BACnet by the Rust decoder |
+| `jwt` | null | Upload API bearer token; also read from ace-agent.config |
+| `gateway` | null | Gateway slug in the upload URL |
+| `client`, `site` | `client`, `site` | Metric labels and VOLTTRON topic components |
+| `analytics_enabled` | true | Analyze completed captures before compression |
+| `publish_to_volttron` | false | Also publish metrics on the message bus |
+| `analytics_topic_prefix` | `/{client}/{site}/net-stats` | Topic prefix |
+| `otlp_metrics_endpoint` | null | Full OTLP/HTTP metrics URL; null uses standard OTEL environment configuration |
+| `otlp_export_interval` | 30 | Positive export interval in seconds |
 
-- `capture_duration`: Duration of each packet capture in seconds (default: 300)
-- `capture_interval`: Interval between captures in seconds (default: 3600)
-- `upload_interval`: Interval for checking and uploading captures in seconds (default: 60)
-- `interface`: Network interface to capture on (optional)
-- `capture_path`: Path to store capture files (default: /var/lib/volttron/packet_captures)
-- `protocol`: Protocol to capture (default: UDP)
-- `ports`: List of ports or single port to capture (default: 47808)
-- `api_key`: API key for upload service
-- `api_url`: URL for upload service (default: https://app.visualbacnet.com/api/v2/upload)
-- `gateway_name`: Name of the gateway (default: system hostname)
-- `client`: Client identifier for organizing metrics (default: "client")
-- `site`: Site identifier for organizing metrics (default: "site")
-- `analytics_enabled`: Enable packet capture analytics processing (default: true)
-- `publish_to_volttron`: Publish metrics to VOLTTRON message bus (default: true)
-- `analytics_topic_prefix`: Prefix for analytics topics (default: /{client}/{site}/net-stats if not specified)
-- `prometheus_enabled`: Enable writing metrics in Prometheus format for node_exporter (default: false)
-- `prometheus_metrics_path`: Path where Prometheus metrics files will be written (default: /var/lib/node_exporter/textfile_collector)
+Uploads use `/api/gateways/{gateway}/pcap` at the `url` in
+`/var/lib/volttron/ace-agent.config`. Host labels use the gateway name from that
+file, with underscores replaced by hyphens, or the system hostname.
 
-## Installation
+## Metrics
 
-1. Clone the repository
-2. Install the agent
+OTLP/HTTP export was introduced in 1.9.0. This release retains it, supports endpoint
+and interval updates through the config store, and removes obsolete Prometheus
+settings from the sample configuration. There is no metrics HTTP listener or
+node_exporter textfile. The default receiver is `http://localhost:4318/v1/metrics`.
+With a null endpoint, the exporter honors `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or
+`OTEL_EXPORTER_OTLP_ENDPOINT`, plus standard OTEL headers and TLS settings.
 
+Metrics retain the `bacnet_` prefix and `client`, `site`, and `host` labels.
+The SDK normalizes instrument names to lowercase. Slash-separated topic names
+become underscore-separated OTLP names. Each completed capture replaces the gauge
+snapshot, which is exported repeatedly between captures. Previously observed
+message and destination types absent from the next capture become zero.
+
+Published values include:
+
+- `score`, `broadcast_ratio`, `local_broadcast_ratio`, `remote_station_ratio`,
+  `whois_ratio`, `prop_acked_ratio`, and `props_acked_ratio`.
+- `packet_count`, `device_count`, and `message_types/{type}`.
+- `destination_types/{type}` for local/global/remote broadcasts and local/remote stations.
+- `malformed_packet_count`, `skipped_frame_count`, and `capture_stopped_early`.
+
+Optional VOLTTRON topics follow `{analytics_topic_prefix}/{gateway_name}/{metric}`.
+The common discovery, Read Property, and Read Property Multiple names are preserved.
+Less common message types can use the Rust decoder's native names.
+
+## Migration behavior
+
+The Rust reader supports PCAP and PCAPNG and does not retain individual packets.
+Analysis runs in a worker thread so capture, upload, and VOLTTRON greenlets stay
+responsive. Empty captures publish a complete zero snapshot. Invalid file headers
+fail analysis without replacing the last successful snapshot. Recoverable malformed
+records are skipped; diagnostics mark captures that could only be read partially.
+
+The health scoring formula is retained, with one classification change: its
+additional global-Who-Is penalty counts Who-Is addressed to the BACnet global
+broadcast. The old decoder used explicit instance range 0–4194303, which is not
+exposed by the current native API. Scores can therefore differ for those requests.
+Device discovery follows the Rust analyzer's device-ID deduplication. Segmented
+APDUs are classified without reassembly; decoder differences can change counts for
+malformed or previously unsupported traffic.
+
+## Development and performance
+
+```sh
+python -m pip install -r PacketCapture/requirements.txt pytest gevent
+python -m pytest -q
 ```
-vctl install <agent_dir> --agent-config <config_file> --start
+
+The tests build synthetic PCAP/PCAPNG fixtures and send actual OTLP protobuf requests
+to a local HTTP receiver; they do not need VOLTTRON or capture privileges.
+
+To compare against a pre-migration checkout, also install Scapy and BACpypes in the
+benchmark environment:
+
+```sh
+python scripts/benchmark_analytics.py /path/to/sample.pcap \
+  --legacy-package /path/to/old/PacketCapture/packet_capture
 ```
 
-3. Configure the agent using the config store (optional, if you want to update the config)
-
-```
-vctl config store <agent_vip_identity> config <path_to_config_file> --json
-```
-
-## Analytics Features
-
-The agent includes built-in analytics for BACnet packet captures. When `analytics_enabled` is set to true, the agent will process packet captures immediately after they are completed to extract network metrics. Analytics are run on the same schedule as packet captures.
-
-### VOLTTRON Metrics
-
-When `publish_to_volttron` is enabled, the agent will publish metrics to the VOLTTRON message bus. The metrics are published to topics using the format:
-
-```
-{analytics_topic_prefix}/{gateway_name}/{metric}
-```
-
-### Prometheus Metrics
-
-When `prometheus_enabled` is enabled, the agent will write metrics in Prometheus text format to a file that can be consumed by the Prometheus Node Exporter's textfile collector. The agent uses the official prometheus_client library to ensure proper formatting and compatibility. The metrics are written to:
-
-```
-{prometheus_metrics_path}/bacnet_metrics.prom
-```
-
-This allows the metrics to be scraped by Prometheus and visualized in dashboards like Grafana. All metrics:
-- Are prefixed with `bacnet_` for clear identification
-- Include labels for `client`, `site`, and `gateway` for proper organization and filtering
-- Use the same client and site IDs that are used in the VOLTTRON topic path
-- Are stored as Prometheus Gauge type metrics suitable for values that can go up and down
-
-### Published Metrics
-
-- `score`: Overall network health score (0-100)
-- `local_broadcast_ratio`: Percentage of local broadcast traffic
-- `remote_station_ratio`: Percentage of unicast (point-to-point) traffic
-- `whois_ratio`: Percentage of Who-Is/Who-Has discovery traffic
-- `prop_acked_ratio`: Read Property response success rate
-- `props_acked_ratio`: Read Property Multiple response success rate
-- `packet_count`: Total number of packets analyzed
-- `device_count`: Number of unique devices detected
-- `message_types/{type}`: Count for each type of BACnet message
-- `destination_types/{type}`: Count for each type of destination address
-
-## Packet Processing Library
-
-This agent originally used pyshark for packet processing, but has been refactored to use scapy. The change provides the following benefits:
-
-- **Simplified dependencies**: Removes the need for nest_asyncio and avoids issues with asyncio event loop nesting
-- **Better performance**: Scapy provides more efficient packet processing compared to pyshark
-- **Less overhead**: Removes dependency on external tools like tshark
-- **More direct access**: Works directly with packet data instead of going through parsing layers
+On a local 6,680-packet BACnet sample, three measured runs after a warmup had median
+analysis times of approximately 0.818 s (legacy) and 0.039 s (Rust), about 21× faster.
+These times include the Python compatibility adapter, exclude export and capture,
+and depend on the workload and host. The benchmark asserts matching packet and
+message counts; it does not claim identical health scores or malformed-frame handling.
 
 ## Version History
+
+- 1.10.0:
+  - Use ot-pcap-processor native Rust decoding and aggregation in a worker thread.
+  - Recognize configured BACnet ports and PCAPNG captures.
+  - Configure OTLP endpoint and export interval; atomically replace gauge snapshots.
+  - Fix empty-capture scores and zero stale message counts after each capture.
+  - Add malformed/partial-capture diagnostics; document global-Who-Is score classification.
+
 - 1.9.4:
   - Add 0–15 seconds of random jitter to the five-minute upload timeout cooldown
 - 1.9.3:
