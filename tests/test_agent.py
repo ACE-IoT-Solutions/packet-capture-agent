@@ -97,7 +97,7 @@ def test_endpoint_reconfiguration_keeps_snapshot(agent_module, monkeypatch):
     monkeypatch.setattr(agent_module, "OtlpMetrics", constructor)
     agent._configure_otlp("http://collector:4318/v1/metrics", 60)
     constructor.assert_called_once_with(
-        "packet.agent", "1.10.0", "http://collector:4318/v1/metrics", 60
+        "packet.agent", agent_module.__version__, "http://collector:4318/v1/metrics", 60
     )
     previous.shutdown.assert_called_once()
     constructor.return_value.publish.assert_called_once_with(
@@ -397,3 +397,27 @@ def test_capture_collision_does_not_replace_queued_file_or_metadata(
     agent.packet_capture()
     assert compressed.read_bytes() == b"queued capture"
     assert annotation_path(capture).read_bytes() == original_metadata
+
+
+def test_ack_fragments_publish_separately_in_metrics_and_upload_metadata(
+    agent_module, tmp_path
+):
+    agent = make_agent(agent_module)
+    frames = [
+        bacnet_frame(b"\x00\x05\x01\x0c", port=47809),
+        bacnet_frame(b"\x3c\x01\x00\x01\x0c", port=47809),
+        bacnet_frame(b"\x38\x01\x01\x01\x0c", port=47809),
+    ]
+    annotation = agent.process_analytics(
+        write_pcap(tmp_path / "fragments.pcap", frames)
+    )
+    values = agent._metric_snapshot
+    assert values["message_types/ReadPropertyRequest"] == 1
+    assert values["message_types/ReadPropertyACK"] == 0
+    assert values["message_types/read_property_response_fragment"] == 2
+    assert values["prop_acked_ratio"] == 0
+    assert annotation["analysis"]["metrics"]["prop_acked_ratio"] == 0
+    assert annotation["analysis"]["processor_version"].startswith("0.8.")
+    assert (
+        annotation["unicast_packet_count"] + annotation["broadcast_packet_count"] == 3
+    )

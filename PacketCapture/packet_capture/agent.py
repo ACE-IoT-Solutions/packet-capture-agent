@@ -55,7 +55,7 @@ from packet_capture.capture_upload import (
 )
 from packet_capture.metrics import OtlpMetrics
 
-__version__ = "1.10.0"
+__version__ = "1.10.1"
 
 
 def packet_capture(config_path, **kwargs):
