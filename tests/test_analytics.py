@@ -114,12 +114,13 @@ def test_truncated_frame_preserves_valid_results(tmp_path):
     assert result["skipped_frame_count"] == 1
 
 
-def test_segmented_read_property_ack_keeps_dashboard_name(tmp_path):
+def test_segmented_read_property_ack_keeps_native_fragment_name(tmp_path):
     frame = bacnet_frame(
         b"\x38\x01\x00\x01\x0c\x00", function=10, destination="10.0.0.2"
     )
     result = process_pcap(write_pcap(tmp_path / "segmented.pcap", [frame]), [])
-    assert result["traffic_type_counter"] == {"ReadPropertyACK": 1}
+    assert result["traffic_type_counter"] == {"read_property_response_fragment": 1}
+    assert result["packet_count"] == 1
 
 
 @pytest.mark.parametrize("npdu", [b"\x01\x00", b"\x01\x20\xff\xff\x00\xff"])
@@ -142,3 +143,59 @@ def test_whois_penalty_uses_decoded_bounds_independently_of_destination(
     result = process_pcap(write_pcap(tmp_path / "whois-range.pcap", [frame]), [])
     assert sum(result["global_whois"].values()) == expected
     assert scores(result)["total_score"] == (40 if expected else 70)
+
+
+@pytest.mark.parametrize(
+    "service, name, ratio",
+    [
+        (12, "ReadProperty", "prop_acked_ratio"),
+        (14, "ReadPropertyMultiple", "props_acked_ratio"),
+    ],
+)
+@pytest.mark.parametrize("complete_ack", [False, True])
+def test_fragments_do_not_inflate_complete_ack_ratios(
+    tmp_path, service, name, ratio, complete_ack
+):
+    frames = [bacnet_frame(b"\x00\x05\x01" + bytes([service]))]
+    if complete_ack:
+        frames.append(bacnet_frame(b"\x30\x01" + bytes([service])))
+    # First and final fragments are both incomplete, in both directions.
+    for header in (
+        b"\x0c\x05\x01\x00\x01",
+        b"\x08\x05\x01\x01\x01",
+        b"\x3c\x01\x00\x01",
+        b"\x38\x01\x01\x01",
+    ):
+        frames.append(bacnet_frame(header + bytes([service])))
+    result = process_pcap(write_pcap(tmp_path / "fragments.pcap", frames), [])
+    types = result["traffic_type_counter"]
+    native = "read_property_multiple" if service == 14 else "read_property"
+    assert types[name + "Request"] == 1
+    assert types.get(name + "ACK", 0) == int(complete_ack)
+    assert types[native + "_request_fragment"] == 2
+    assert types[native + "_response_fragment"] == 2
+    assert "apdu_3" not in types
+    assert all(count >= 0 for count in types.values())
+    assert sum(types.values()) == result["packet_count"] == len(frames)
+    assert scores(result)[ratio] == int(complete_ack)
+
+
+@pytest.mark.parametrize(
+    "apdu, expected",
+    [
+        (b"\x10\x04", "unconfirmed_private_transfer"),
+        (b"\x10\x0b", "unconfirmed_cov_notification_multiple"),
+        (b"\x10\x0c", "unconfirmed_audit_notification"),
+        (b"\x10\x0d", "who_am_i"),
+        (b"\x10\xff", "unknown_unconfirmed_255"),
+        (b"\x00\x05\x01\xff", "unknown_confirmed_255_request"),
+        (b"\x00\x05\x01\x06", "atomic_read_file_request"),
+        (b"\x20\x01\x0f", "WritePropertyACK"),
+    ],
+)
+def test_service_registry_names_are_preserved(tmp_path, apdu, expected):
+    result = process_pcap(
+        write_pcap(tmp_path / "service.pcap", [bacnet_frame(apdu)]), []
+    )
+    assert result["traffic_type_counter"] == {expected: 1}
+    assert result["packet_count"] == 1

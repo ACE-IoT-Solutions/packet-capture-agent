@@ -1,7 +1,7 @@
 """Rust-backed PCAP/PCAPNG analysis with the agent's BACnet metric names.
 
-Destination classification and segmented-ACK naming cross the Python observation callback. Packet
-reading, protocol decoding, source counts, edges and discovery run in Rust.
+A streaming callback classifies destinations and full-range Who-Is requests.
+Packet reading, protocol decoding, source counts, edges and discovery run in Rust.
 """
 
 import logging
@@ -45,8 +45,6 @@ def _message_name(name):
         return "AbortPDU"
     if name in ("apdu_2", "apdu_4"):
         return {"apdu_2": "SimpleAckPDU", "apdu_4": "SegmentAckPDU"}[name]
-    if name.startswith("unconfirmed_"):
-        return "UnconfirmedRequestPDU"
     return name
 
 
@@ -62,7 +60,6 @@ def process_pcap(
     broadcasts = set(broadcast_addrs)
     destinations = Counter()
     global_whois = Counter()
-    segmented_acks = Counter()
 
     def observe(event):
         if event["kind"] != "bacnet_ip":
@@ -84,16 +81,6 @@ def process_pcap(
                 "global_broadcast": "GlobalBroadcast",
             }[kind]
         destinations[name] += 1
-        service = observation["service"]
-        if (
-            observation["message_kind"]["kind"] == "complex_ack"
-            and observation["segmentation"]["segmented"]
-            and service
-        ):
-            native = "apdu_3"
-            mapped = _MESSAGE_NAMES.get(service["name"] + "_response")
-            if mapped:
-                segmented_acks[(native, mapped)] += 1
         if observation["who_is_range"] == {
             "kind": "bounded",
             "low_limit": 0,
@@ -114,11 +101,6 @@ def process_pcap(
             messages[_message_name(name)] += count
         if source["broadcasts"]:
             broadcast_src[source["address"]] += source["broadcasts"]
-    for (native, mapped), count in segmented_acks.items():
-        messages[native] -= count
-        if messages[native] == 0:
-            del messages[native]
-        messages[mapped] += count
     address_map = {
         device["address"]: device["instance"] for device in summary["devices"]
     }

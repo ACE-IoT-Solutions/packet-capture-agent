@@ -31,7 +31,7 @@ setup(
     author_email="cristian@aceiotsolutions.com",
     install_requires=[
         "volttron",
-        "ot-pcap-processor>=0.7.0,<0.8.0",
+        "ot-pcap-processor>=0.8.0,<0.9.0",
         "netifaces",
         "opentelemetry-sdk>=1.23.0",
         "opentelemetry-exporter-otlp-proto-http>=1.23.0",

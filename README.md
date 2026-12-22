@@ -13,9 +13,9 @@ Use Python 3.9 or newer. Install the agent in the VOLTTRON environment:
 vctl install PacketCapture --agent-config PacketCapture/packet_capture/config --start
 ```
 
-The agent requires `ot-pcap-processor>=0.7.0,<0.8.0`, which provides native Python
-bindings and decoded Who-Is instance ranges. Earlier CLI-only PyPI releases cannot
-be used. For a source install, use a v0.7.0 checkout in the same environment before installing the agent:
+The agent requires `ot-pcap-processor>=0.8.0,<0.9.0`, which provides native Python
+bindings, decoded Who-Is instance ranges, and BACnet 2024 service names. Earlier CLI-only PyPI releases cannot
+be used. For a source install, use a v0.8.0 checkout in the same environment before installing the agent:
 
 ```sh
 python -m pip install /path/to/ot-pcap-processor
@@ -103,7 +103,9 @@ Published values include:
 
 Optional VOLTTRON topics follow `{analytics_topic_prefix}/{gateway_name}/{metric}`.
 The common discovery, Read Property, and Read Property Multiple names are preserved.
-Less common message types can use the Rust decoder's native names.
+Less common message types use the Rust decoder's native BACnet 2024 service names.
+Segmented request/response fragments retain native names ending in `_fragment`;
+they contribute to packet counts but not complete request/ACK counts or ACK ratios.
 
 ## Capture upload metadata
 
@@ -149,7 +151,8 @@ additional global-Who-Is penalty again uses the original explicit instance range
 Unbounded, limited-range, and malformed Who-Is requests do not trigger that extra
 penalty. This replaces the destination-based workaround used with processor 0.6.0.
 Device discovery follows the Rust analyzer's device-ID deduplication. Segmented
-APDUs are classified without reassembly; decoder differences can change counts for
+APDUs are classified without reassembly and counted separately from complete
+requests and responses; decoder differences can change counts for
 malformed or previously unsupported traffic.
 
 ## Development and performance
@@ -175,8 +178,16 @@ analysis times of approximately 0.818 s (legacy) and 0.039 s (Rust), about 21× 
 These times include the Python compatibility adapter, exclude export and capture,
 and depend on the workload and host. The benchmark asserts matching packet and
 message counts; it does not claim identical health scores or malformed-frame handling.
+Processor 0.8.0 names additional services and separates fragments, so captures with
+these messages can fail the legacy message-count comparison even when packet totals
+match. The timing above records the earlier 0.7.0 comparison.
 
 ## Version History
+
+- 1.10.1:
+  - Upgrade ot-pcap-processor to >=0.8.0,<0.9.0 for BACnet 2024 service names.
+  - Retain native names for additional unconfirmed services and segmented fragments.
+  - Keep segmented request/ACK fragments out of complete-message success ratios.
 
 - 1.10.0:
   - Send durable per-capture metadata and BACnet unicast/broadcast counts to Flightdeck.
